@@ -1,11 +1,13 @@
 #include <Arduino.h>
 #include <Wire.h>
+#include <SPI.h>
 #include <U8g2lib.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include "soc/rtc_cntl_reg.h"
 #include "driver/rtc_io.h"
 #include "esp_system.h"
@@ -17,46 +19,25 @@
 #include "esp_mac.h"
 #include "mbedtls/sha256.h"
 #include <WiFi.h>
-#include <DFRobot_SHT3x.h>
-#include "DFRobot_GNSS.h"
 #include <ArduinoJson.h>
+#include <Adafruit_ADS1X15.h>
+#include <SCL3300.h>
 
-#define sensor_t camera_sensor_t
-#include "esp_camera.h"
-#undef sensor_t
+// Load switches (active high, keep ACTIVE for peripherals)
+#define LD_SWCH_1 13
+#define LD_SWCH_2 14
 
-#include "edge-impulse-sdk/classifier/ei_run_classifier.h"
-#include "edge-impulse-sdk/dsp/image/image.hpp"
-#include "model-parameters/model_variables.h"
+// I2C bus (shared)
+#define I2C_SDA_GPIO 1
+#define I2C_SCL_GPIO 2
 
-#define VDD_POWER 13  // Camera power GPIO
+// GNSS (u-blox MAX-M10S) on I2C (DDC)
+#define GNSS_I2C_ADDR 0x42
 
-// Camera pins (DFR0975)
-#define PWDN_GPIO_NUM    -1
-#define RESET_GPIO_NUM   -1
-#define SIOD_GPIO_NUM    1
-#define SIOC_GPIO_NUM    2
-#define VSYNC_GPIO_NUM   6
-#define HREF_GPIO_NUM    42
-#define XCLK_GPIO_NUM    45
-#define PCLK_GPIO_NUM    5
-#define Y9_GPIO_NUM      48
-#define Y8_GPIO_NUM      46
-#define Y7_GPIO_NUM      8
-#define Y6_GPIO_NUM      7
-#define Y5_GPIO_NUM      4
-#define Y4_GPIO_NUM      41
-#define Y3_GPIO_NUM      40
-#define Y2_GPIO_NUM      39
-
-#define WARMUP_TARGET_FRAMES 30
-#define WARMUP_TIMEOUT_MS    10000
-#define MAX_CONSECUTIVE_NULL_FRAMES 5
-#define WARMUP_FRAME_DELAY_MS 50
-
-#define EI_CAMERA_RAW_FRAME_BUFFER_COLS 800
-#define EI_CAMERA_RAW_FRAME_BUFFER_ROWS 600
-#define EI_CAMERA_FRAME_BYTE_SIZE 3
+#ifndef GNSS_ACQUIRE_TIMEOUT_MS
+// Cold-start TTFF can be 30-90s depending on antenna + sky view.
+#define GNSS_ACQUIRE_TIMEOUT_MS 60000UL
+#endif
 
 #define MAX_CYCLE_TIME_MS 120000
 static unsigned long cycleStartTime = 0;
@@ -65,46 +46,30 @@ static bool isCycleTimeoutExceeded(void) {
   return (millis() - cycleStartTime > MAX_CYCLE_TIME_MS);
 }
 
-__attribute__((weak)) void* ei_malloc(size_t size) {
-  if (size == 0) return nullptr;
-  if (size > 1024) {
-    void* p = heap_caps_aligned_alloc(16, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (p) return p;
-  }
-  return heap_caps_aligned_alloc(16, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-}
-__attribute__((weak)) void* ei_calloc(size_t nitems, size_t size) {
-  size_t total = nitems * size;
-  if (total == 0) return nullptr;
-  void* p = nullptr;
-  if (total > 1024) p = heap_caps_aligned_alloc(16, total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (!p) p = heap_caps_aligned_alloc(16, total, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (p) memset(p, 0, total);
-  return p;
-}
-__attribute__((weak)) void ei_free(void* ptr) { heap_caps_free(ptr); }
-
-#define ei_printf(...) do { Serial.printf(__VA_ARGS__); } while(0)
-#define ei_sleep(ms) (vTaskDelay(pdMS_TO_TICKS(ms)), EI_IMPULSE_OK)
-
-uint8_t* snapshot_buf = nullptr;
-bool is_initialised = false;
-float levelConfidence = 0.0f;
-float materialConfidence = 0.0f;
-float fillLevel = -1.0f;
-String detectedMaterial;
-float materialClassConfidences[13] = {0};
-float overallConfidence = 0.0f;
-static bool debug_nn = false;
-uint8_t* classificationPhoto = nullptr;
-size_t classificationPhotoSize = 0;
-bool doCameraTCPJob = true;
-int topCropPercent = 40;
-
 // Phase 2b: sleep and modem
 #define uS_TO_S_FACTOR 1000000ULL
-#define DEFAULT_SLEEP_TIME 3600  // seconds
+#define DEFAULT_SLEEP_TIME 120  // seconds
 RTC_DATA_ATTR int customSleepDuration = DEFAULT_SLEEP_TIME;
+
+// -------------------------------
+// GNSS (NMEA over u-blox DDC/I2C)
+// -------------------------------
+struct GnssFix {
+  bool valid = false;        // true if we saw a valid fix (RMC=A and/or GGA fixQuality>0)
+  double lat_deg = 0.0;
+  double lon_deg = 0.0;
+  float speed_knots = 0.0f;
+  float course_deg = 0.0f;
+  float altitude_m = 0.0f;
+  int fix_quality = 0;       // from GGA
+  int sats_used = 0;         // from GGA
+  float hdop = 0.0f;         // from GGA
+  // RMC time/date (UTC)
+  int utc_hh = -1, utc_mm = -1, utc_ss = -1;
+  int utc_DD = -1, utc_MM = -1, utc_YY = -1; // YY=00..99
+};
+
+static GnssFix g_gnssLastFix;  // latest fix since wake (overwritten each cycle)
 
 #define BC95_RX_PIN 44  // ESP32 RX connected to BC95 TX
 #define BC95_TX_PIN 43  // ESP32 TX connected to BC95 RX
@@ -124,67 +89,127 @@ static bool usePSM = false;  // Set true to keep modem in PSM during sleep (VDD 
 static bool useEDRX = true;
 #define EDRX_CYCLE "0011"  // 40.96 seconds
 
+// If true: after sending telemetry, wait for a server response (AT+QIRD) and parse commands.
+// If false: skip waiting entirely to minimize on-time.
+static bool waitForServerResponse = false;
+
 static uint64_t device_id = 0;
 static char measurement_id[37] = {0};
 
-// Telemetry stubs for buildLineProtocolASCII (sensors can be added later)
 static int batteryPercentage = 0;
-static bool sensorDataValid = false;
-static struct { float temperature = 0.0f; float humidity = 0.0f; } sensorData;
-static bool gpsFixObtained = false;
-static bool gnssCoordinatesValid = false;
-static double gnssLatitude = 0.0;
-static double gnssLongitude = 0.0;
-
-static bool useGNSS = false;  // Enable GNSS module (GPS + GLONASS)
-DFRobot_GNSS_I2C gnss(&Wire, GNSS_DEVICE_ADDR);
-
-static bool useSHT30 = true;
 static bool useFuelGauge = true;
 #define MAX17048_I2C_ADDR 0x36
-static DFRobot_SHT3x sht30(&Wire, 0x45);
+#define ADS1115_I2C_ADDR 0x48
 
-// GNSS: timeout for fix acquisition and NVS fallback
-#define TIMEOUT_DURATION 120000   // ms (2 min) for getGNSS loop
-#define NVS_GNSS_NAMESPACE "gnss_pos"
-#define NVS_KEY_LAT "lat"
-#define NVS_KEY_LON "lon"
-#define NVS_KEY_TS "ts"
-#define GNSS_MAX_STALE_AGE_SEC (24 * 60 * 60)  // 24 hours
-static bool gnssPositionIsStale = false;
+#ifndef CALIBRATION_K_SIG1
+#define CALIBRATION_K_SIG1 1.0f
+#endif
+#ifndef CALIBRATION_K_SIG3
+#define CALIBRATION_K_SIG3 1.0f
+#endif
+
+static float lastSig1V = 0.0f;
+static float lastSig3V = 0.0f;
+Adafruit_ADS1115 ads;
+static bool ads1115_initialized = false;
+
+// ---- Minimal ADS1115 I2C driver (avoids Adafruit_BusIO calling Wire.begin() with default pins) ----
+// We still use Adafruit_ADS1115 for gain/dataRate bookkeeping + computeVolts().
+static bool ads1115WriteRegister(uint8_t reg, uint16_t value) {
+  Wire.beginTransmission(ADS1115_I2C_ADDR);
+  Wire.write(reg);
+  Wire.write((uint8_t)(value >> 8));
+  Wire.write((uint8_t)(value & 0xFF));
+  return (Wire.endTransmission(true) == 0);
+}
+
+static bool ads1115ReadRegister(uint8_t reg, uint16_t& out) {
+  Wire.beginTransmission(ADS1115_I2C_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  int n = Wire.requestFrom((uint8_t)ADS1115_I2C_ADDR, (uint8_t)2, (uint8_t)true);
+  if (n != 2) return false;
+  out = ((uint16_t)Wire.read() << 8) | (uint16_t)Wire.read();
+  return true;
+}
+
+static uint16_t adsGainToConfigBits(adsGain_t g) {
+  switch (g) {
+    case GAIN_TWOTHIRDS: return 0x0000; // +/-6.144V
+    case GAIN_ONE:       return 0x0200; // +/-4.096V
+    case GAIN_TWO:       return 0x0400; // +/-2.048V
+    case GAIN_FOUR:      return 0x0600; // +/-1.024V
+    case GAIN_EIGHT:     return 0x0800; // +/-0.512V
+    case GAIN_SIXTEEN:   return 0x0A00; // +/-0.256V
+    default:             return 0x0400;
+  }
+}
+
+static bool ads1115InitLowLevel(void) {
+  // Probe + read config register with retries.
+  for (int i = 0; i < 3; i++) {
+    Wire.beginTransmission(ADS1115_I2C_ADDR);
+    if (Wire.endTransmission(true) != 0) {
+      delay(5);
+      continue;
+    }
+    uint16_t cfg;
+    if (ads1115ReadRegister(0x01, cfg)) return true;
+    delay(5);
+  }
+  return false;
+}
+
+// SCL3300 inclinometer (MISO=16, MOSI=15, SCK=17, CSB=18)
+#define SCL3300_SCK  17
+#define SCL3300_MISO 16
+#define SCL3300_MOSI 15
+#define SCL3300_CSB  18
+#define NVS_NAMESPACE_SCL3300_CAL "scl3300_cal"
+static SCL3300 inclinometer;
+static float lastTiltX = 0.0f, lastTiltY = 0.0f, lastTiltZ = 0.0f;
+static float lastTempC = 0.0f;
+static bool scl3300DataValid = false;
+static bool scl3300ZeroValid = false;
+static float zeroAngX = 0.0f, zeroAngY = 0.0f, zeroAngZ = 0.0f;
 
 #ifndef I2C_CLOCK_HZ
-#define I2C_CLOCK_HZ 100000UL
+// Conservative default. If the bus is marginal (long wires / weak pullups / multiple devices),
+// reads can fail even though address ACKs during scan succeed.
+#define I2C_CLOCK_HZ 50000UL
 #endif
+// Keep a single I2C clock for the whole bus. Switching speeds between devices (OLED 400k vs ADS 100k)
+// was a common source of flaky behavior on ESP32-S3 when additional peripherals were added.
 
 // Phase 1c: I2C and OLED
 static bool i2c_bus_initialized = false;
 
 static void i2cBusRecover(void) {
   Serial.println("Attempting I2C bus recovery...");
-  pinMode(SIOD_GPIO_NUM, INPUT);
-  if (digitalRead(SIOD_GPIO_NUM) == LOW) {
+  pinMode(I2C_SDA_GPIO, INPUT_PULLUP);
+  pinMode(I2C_SCL_GPIO, INPUT_PULLUP);
+  if (digitalRead(I2C_SDA_GPIO) == LOW) {
     Serial.println("SDA stuck LOW, toggling SCL to release...");
-    pinMode(SIOC_GPIO_NUM, OUTPUT);
+    pinMode(I2C_SCL_GPIO, OUTPUT);
     for (int i = 0; i < 16; i++) {
-      digitalWrite(SIOC_GPIO_NUM, LOW);
+      digitalWrite(I2C_SCL_GPIO, LOW);
       delayMicroseconds(5);
-      digitalWrite(SIOC_GPIO_NUM, HIGH);
+      digitalWrite(I2C_SCL_GPIO, HIGH);
       delayMicroseconds(5);
-      if (digitalRead(SIOD_GPIO_NUM) == HIGH) {
+      if (digitalRead(I2C_SDA_GPIO) == HIGH) {
         Serial.printf("I2C bus released after %d SCL toggles\n", i + 1);
         break;
       }
     }
-    pinMode(SIOD_GPIO_NUM, OUTPUT);
-    digitalWrite(SIOD_GPIO_NUM, LOW);
+    pinMode(I2C_SDA_GPIO, OUTPUT);
+    digitalWrite(I2C_SDA_GPIO, LOW);
     delayMicroseconds(5);
-    digitalWrite(SIOC_GPIO_NUM, HIGH);
+    digitalWrite(I2C_SCL_GPIO, HIGH);
     delayMicroseconds(5);
-    digitalWrite(SIOD_GPIO_NUM, HIGH);
+    digitalWrite(I2C_SDA_GPIO, HIGH);
     delayMicroseconds(5);
-    pinMode(SIOD_GPIO_NUM, INPUT);
-    pinMode(SIOC_GPIO_NUM, INPUT);
+    pinMode(I2C_SDA_GPIO, INPUT_PULLUP);
+    pinMode(I2C_SCL_GPIO, INPUT_PULLUP);
   } else {
     Serial.println("SDA is HIGH, bus appears OK");
   }
@@ -193,80 +218,350 @@ static void i2cBusRecover(void) {
 static void initI2CBusOnce(void) {
   if (i2c_bus_initialized) return;
   Serial.printf("Initializing I2C bus (SDA: GPIO%d, SCL: GPIO%d, %lu Hz)...\n",
-                SIOD_GPIO_NUM, SIOC_GPIO_NUM, (unsigned long)I2C_CLOCK_HZ);
+                I2C_SDA_GPIO, I2C_SCL_GPIO, (unsigned long)I2C_CLOCK_HZ);
   i2cBusRecover();
-  Wire.begin(SIOD_GPIO_NUM, SIOC_GPIO_NUM);
+  // Ensure pullups even if external pullups are weak/missing.
+  pinMode(I2C_SDA_GPIO, INPUT_PULLUP);
+  pinMode(I2C_SCL_GPIO, INPUT_PULLUP);
+  delay(5);
+  Wire.begin(I2C_SDA_GPIO, I2C_SCL_GPIO);
   Wire.setClock(I2C_CLOCK_HZ);
+  Wire.setTimeOut(100);
   i2c_bus_initialized = true;
   Serial.println("I2C bus initialized");
 }
 
-// GNSS NVS: save/load last-known position for fallback
-static void saveGNSSToNVS(double lat, double lon) {
-  nvs_handle_t h;
-  esp_err_t err = nvs_open(NVS_GNSS_NAMESPACE, NVS_READWRITE, &h);
-  if (err != ESP_OK) {
-    Serial.printf("Failed to open GNSS NVS namespace: %s\n", esp_err_to_name(err));
-    return;
+static void i2cScan(void) {
+  // Full bus scans can worsen an already-marginal bus (and some devices dislike scans).
+  // Keep this for manual debugging only.
+  Serial.println("I2C bus scan (0x08-0x77):");
+  int found = 0;
+  for (uint8_t addr = 0x08; addr <= 0x77; addr++) {
+    Wire.beginTransmission(addr);
+    uint8_t err = Wire.endTransmission(true);
+    if (err == 0) {
+      Serial.printf("  0x%02X", addr);
+      if (addr == ADS1115_I2C_ADDR) Serial.print(" [ADS1115]");
+      if (addr == MAX17048_I2C_ADDR) Serial.print(" [MAX17048]");
+      Serial.println();
+      found++;
+    }
   }
-  int64_t lat_int = (int64_t)(lat * 1e7);
-  int64_t lon_int = (int64_t)(lon * 1e7);
-  uint32_t timestamp = (uint32_t)(millis() / 1000);
-  nvs_set_i64(h, NVS_KEY_LAT, lat_int);
-  nvs_set_i64(h, NVS_KEY_LON, lon_int);
-  nvs_set_u32(h, NVS_KEY_TS, timestamp);
-  err = nvs_commit(h);
-  nvs_close(h);
-  if (err == ESP_OK) {
-    Serial.printf("Saved GNSS to NVS: %.6f, %.6f (ts=%u)\n", lat, lon, timestamp);
-  } else {
-    Serial.printf("Failed to commit GNSS to NVS: %s\n", esp_err_to_name(err));
+  if (found == 0) Serial.println("  No devices found");
+  else Serial.printf("  Found %d device(s)\n", found);
+}
+
+static void i2cQuickProbe(void) {
+  auto probe = [](uint8_t addr, const char* name) {
+    Wire.beginTransmission(addr);
+    uint8_t e = Wire.endTransmission(true);
+    Serial.printf("[DBG] I2C probe 0x%02X (%s) err=%u\n", addr, name, (unsigned)e);
+  };
+  probe(ADS1115_I2C_ADDR, "ADS1115");
+  probe(MAX17048_I2C_ADDR, "MAX17048");
+  probe(0x3C, "OLED?");
+}
+
+// -------------------------------
+// GNSS (u-blox MAX-M10S) helpers
+// -------------------------------
+static bool nmeaChecksumOK(const String& line) {
+  // Accept both with and without checksum. If '*' present, validate.
+  int star = line.indexOf('*');
+  if (star < 0) return true;
+  if (star + 2 >= (int)line.length()) return false;
+  uint8_t calc = 0;
+  int start = (line.length() > 0 && line[0] == '$') ? 1 : 0;
+  for (int i = start; i < star; i++) calc ^= (uint8_t)line[i];
+  char h1 = line[star + 1];
+  char h2 = line[star + 2];
+  auto hexVal = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    return -1;
+  };
+  int v1 = hexVal(h1), v2 = hexVal(h2);
+  if (v1 < 0 || v2 < 0) return false;
+  uint8_t got = (uint8_t)((v1 << 4) | v2);
+  return got == calc;
+}
+
+static double nmeaDegMinToDecimal(const String& ddmm, const String& hemi) {
+  // ddmm.mmmm (lat) or dddmm.mmmm (lon)
+  if (ddmm.length() < 4) return 0.0;
+  int dot = ddmm.indexOf('.');
+  int minStart = (dot == -1) ? (ddmm.length() - 2) : (dot - 2);
+  if (minStart <= 0) return 0.0;
+  double deg = ddmm.substring(0, minStart).toDouble();
+  double minutes = ddmm.substring(minStart).toDouble();
+  double dec = deg + minutes / 60.0;
+  if (hemi == "S" || hemi == "W") dec = -dec;
+  return dec;
+}
+
+static bool splitNmeaCSV(const String& body, String* out, int maxFields, int& outCount) {
+  outCount = 0;
+  int start = 0;
+  while (outCount < maxFields) {
+    int comma = body.indexOf(',', start);
+    if (comma == -1) {
+      out[outCount++] = body.substring(start);
+      return true;
+    }
+    out[outCount++] = body.substring(start, comma);
+    start = comma + 1;
+  }
+  return true;
+}
+
+static void gnssApplyRMC(const String& body, GnssFix& fix) {
+  // $G?RMC,time,status,lat,N,lon,E,speed,course,date,...
+  String f[16];
+  int n = 0;
+  splitNmeaCSV(body, f, 16, n);
+  if (n < 10) return;
+  const String& t = f[1];
+  const String& status = f[2];
+  const String& lat = f[3];
+  const String& latH = f[4];
+  const String& lon = f[5];
+  const String& lonH = f[6];
+  const String& spd = f[7];
+  const String& crs = f[8];
+  const String& date = f[9];
+
+  if (t.length() >= 6) {
+    fix.utc_hh = t.substring(0, 2).toInt();
+    fix.utc_mm = t.substring(2, 4).toInt();
+    fix.utc_ss = t.substring(4, 6).toInt();
+  }
+  if (date.length() >= 6) {
+    fix.utc_DD = date.substring(0, 2).toInt();
+    fix.utc_MM = date.substring(2, 4).toInt();
+    fix.utc_YY = date.substring(4, 6).toInt();
+  }
+
+  if (status == "A") {
+    if (lat.length() > 0 && lon.length() > 0) {
+      fix.lat_deg = nmeaDegMinToDecimal(lat, latH);
+      fix.lon_deg = nmeaDegMinToDecimal(lon, lonH);
+    }
+    fix.speed_knots = spd.toFloat();
+    fix.course_deg = crs.toFloat();
+    // Mark valid if status is A and we have a plausible lat/lon
+    if (std::fabs(fix.lat_deg) > 0.001 || std::fabs(fix.lon_deg) > 0.001) fix.valid = true;
   }
 }
 
-static bool loadGNSSFromNVS(double& lat, double& lon, uint32_t& age_sec) {
-  nvs_handle_t h;
-  esp_err_t err = nvs_open(NVS_GNSS_NAMESPACE, NVS_READONLY, &h);
-  if (err != ESP_OK) return false;
-  int64_t lat_int = 0, lon_int = 0;
-  uint32_t saved_ts = 0;
-  err = nvs_get_i64(h, NVS_KEY_LAT, &lat_int);
-  if (err != ESP_OK) { nvs_close(h); return false; }
-  err = nvs_get_i64(h, NVS_KEY_LON, &lon_int);
-  if (err != ESP_OK) { nvs_close(h); return false; }
-  nvs_get_u32(h, NVS_KEY_TS, &saved_ts);
-  nvs_close(h);
-  lat = (double)lat_int / 1e7;
-  lon = (double)lon_int / 1e7;
-  uint32_t current_ts = (uint32_t)(millis() / 1000);
-  age_sec = (current_ts > saved_ts) ? (current_ts - saved_ts) : 0;
-  Serial.printf("Loaded GNSS from NVS: %.6f, %.6f (age ~%u s)\n", lat, lon, (unsigned)age_sec);
+static void gnssApplyGGA(const String& body, GnssFix& fix) {
+  // $G?GGA,time,lat,N,lon,E,quality,numSV,HDOP,alt,M,...
+  String f[20];
+  int n = 0;
+  splitNmeaCSV(body, f, 20, n);
+  if (n < 10) return;
+  const String& lat = f[2];
+  const String& latH = f[3];
+  const String& lon = f[4];
+  const String& lonH = f[5];
+  fix.fix_quality = f[6].toInt();
+  fix.sats_used = f[7].toInt();
+  fix.hdop = f[8].toFloat();
+  fix.altitude_m = f[9].toFloat();
+
+  if (fix.fix_quality > 0) {
+    if (lat.length() > 0 && lon.length() > 0) {
+      fix.lat_deg = nmeaDegMinToDecimal(lat, latH);
+      fix.lon_deg = nmeaDegMinToDecimal(lon, lonH);
+    }
+    if (std::fabs(fix.lat_deg) > 0.001 || std::fabs(fix.lon_deg) > 0.001) fix.valid = true;
+  }
+}
+
+static size_t gnssDdcReadPayload(uint8_t* out, size_t outMax, uint16_t* availOut = nullptr) {
+  // u-blox DDC/I2C read pattern:
+  // Each read starts with a 2-byte big-endian "bytes available" header,
+  // followed by up to that many payload bytes.
+  //
+  // Important: avoid doing a separate "avail" transaction + a separate "payload" transaction,
+  // because each transaction starts with the 2-byte header.
+  // So we read (2 + outMax) bytes in one go, then use the header to decide
+  // how many of the remaining bytes are valid payload.
+
+  if (outMax == 0) return 0;
+  size_t req = 2 + outMax;
+  if (req > 255) req = 255; // Wire.requestFrom() length is uint8_t
+
+  int n = Wire.requestFrom((uint8_t)GNSS_I2C_ADDR, (uint8_t)req, (uint8_t)true);
+  if (n < 2) return 0;
+
+  uint8_t msb = (uint8_t)Wire.read();
+  uint8_t lsb = (uint8_t)Wire.read();
+  uint16_t avail = (uint16_t)((msb << 8) | lsb);
+  if (availOut) *availOut = avail;
+
+  size_t toCopy = min((size_t)avail, outMax);
+  size_t got = 0;
+  while (Wire.available() && got < toCopy) {
+    out[got++] = (uint8_t)Wire.read();
+  }
+
+  // Drain any remaining bytes from this request (padding / unused)
+  while (Wire.available()) (void)Wire.read();
+
+  return got;
+}
+
+static bool gnssReadLatestFixSinceWake(GnssFix& outFix, unsigned long timeoutMs) {
+  outFix = GnssFix{};
+
+  // Probe address first (fast fail if GNSS is off)
+  Wire.beginTransmission(GNSS_I2C_ADDR);
+  if (Wire.endTransmission(true) != 0) {
+    Serial.println("[GNSS] No ACK on I2C (0x42)");
+    return false;
+  }
+
+  // Give module a moment after rail-enable.
+  delay(50);
+
+  // Flush any backlog/partial boot noise for a short time.
+  unsigned long flushStart = millis();
+  while (millis() - flushStart < 150) {
+    uint16_t avail = 0;
+    uint8_t dump[64];
+    size_t got = gnssDdcReadPayload(dump, sizeof(dump), &avail);
+    if (avail == 0 || got == 0) break;
+    delay(5);
+  }
+
+  String lineBuf;
+  lineBuf.reserve(160);
+
+  bool sawRmcA = false;
+  bool sawGgaFix = false;
+
+  unsigned long start = millis();
+  while (millis() - start < timeoutMs) {
+    uint16_t avail = 0;
+    // Read in chunks (single transaction each loop).
+    uint8_t chunk[96];
+    size_t got = gnssDdcReadPayload(chunk, sizeof(chunk), &avail);
+    if (avail == 0 || got == 0) {
+      delay(20);
+      continue;
+    }
+
+    for (size_t i = 0; i < got; i++) {
+      char c = (char)chunk[i];
+      if (c == '\r') continue;
+      if (c == '\n') {
+        String line = lineBuf;
+        lineBuf = "";
+        line.trim();
+        if (line.length() == 0) continue;
+        if (line[0] != '$') continue;
+        if (!nmeaChecksumOK(line)) continue;
+
+        // Strip leading '$' and optional checksum
+        int star = line.indexOf('*');
+        String noCk = (star >= 0) ? line.substring(1, star) : line.substring(1);
+
+        // Sentence type is first field (e.g. GNRMC, GPGGA)
+        int comma = noCk.indexOf(',');
+        if (comma < 0) continue;
+        String type = noCk.substring(0, comma);
+        String body = noCk; // includes type as field[0]
+
+        if (type.endsWith("RMC")) {
+          gnssApplyRMC(body, outFix);
+          if (outFix.valid) sawRmcA = true;
+        } else if (type.endsWith("GGA")) {
+          gnssApplyGGA(body, outFix);
+          if (outFix.fix_quality > 0) sawGgaFix = true;
+        }
+
+        // Consider fix complete when we have both indicators.
+        if (sawRmcA && sawGgaFix && outFix.valid) {
+          return true;
+        }
+      } else {
+        if (lineBuf.length() < 200) lineBuf += c;
+      }
+    }
+  }
+
+  return outFix.valid;
+}
+
+// Used only in CALIBRATION_MODE (and for any mode that needs explicit init)
+static bool initADS1115(void) {
+  ads.setGain(GAIN_TWO);
+  ads.setDataRate(RATE_ADS1115_128SPS);
+  if (!ads1115InitLowLevel()) {
+    Serial.println("ADS1115 not found (low-level)");
+    return false;
+  }
+  return true;
+}
+
+static bool readADS1115Signals(float& sig1V, float& sig3V) {
+  // Low-level, single-shot conversions with bounded delays (no busy-wait loops).
+  Serial.printf("[DBG] ADS: Wire clock=%lu Hz\n", (unsigned long)Wire.getClock());
+
+  uint16_t cfg = 0;
+  // Common bits
+  const uint16_t OS_SINGLE = 0x8000;
+  const uint16_t MODE_SINGLE = 0x0100;
+  const uint16_t COMP_QUE_DISABLE = 0x0003;
+  const uint16_t PGA = adsGainToConfigBits(ads.getGain());
+  const uint16_t DR = ads.getDataRate();
+
+  auto readDiff = [&](uint16_t muxBits, int16_t& outCounts) -> bool {
+    // Write config
+    cfg = OS_SINGLE | muxBits | PGA | MODE_SINGLE | DR | COMP_QUE_DISABLE;
+    if (!ads1115WriteRegister(0x01, cfg)) return false;
+
+    // Wait for conversion; at 128SPS it's ~7.8ms. Give margin.
+    delay(12);
+
+    uint16_t raw;
+    if (!ads1115ReadRegister(0x00, raw)) return false;
+    outCounts = (int16_t)raw;
+    return true;
+  };
+
+  // MUX bits for ADS1115
+  const uint16_t MUX_DIFF_0_1 = 0x0000; // AIN0-AIN1
+  const uint16_t MUX_DIFF_0_3 = 0x1000; // AIN0-AIN3
+
+  // Quick probe
+  Wire.beginTransmission(ADS1115_I2C_ADDR);
+  if (Wire.endTransmission(true) != 0) return false;
+
+  int16_t adc0_1 = 0, adc0_3 = 0;
+  if (!readDiff(MUX_DIFF_0_1, adc0_1)) return false;
+  if (!readDiff(MUX_DIFF_0_3, adc0_3)) return false;
+
+  sig1V = -ads.computeVolts(adc0_1);  // negate: AIN1-AIN0
+  sig3V = -ads.computeVolts(adc0_3);  // negate: AIN3-AIN0
   return true;
 }
 
 // OLED: SSD1315 compatible with SSD1306 driver, 128x64, HW I2C
-U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R2, U8X8_PIN_NONE);
 
 static bool showOLED = true;
 
 struct OLEDStatus {
-  // Top bar (updated when modem/sensors available)
   int signalRSSI = 99;      // 0-31 or 99=unknown (CSQ)
-  int networkHour = -1;     // -1=unknown, 0-23
-  int networkMinute = -1;   // -1=unknown, 0-59
-  int batteryPercent = -1;  // -1=unknown, 0-100%
-  // Status lines and progress
+  int networkHour = -1;
+  int networkMinute = -1;
+  int batteryPercent = -1;
   String statusLine1;
   String statusLine2;
   int progress = 0;
   bool showProgress = false;
-  // Classification
-  float fillLevel = -1.0f;
-  String material;
-  float lvlConf = -1.0f;
-  float matConf = -1.0f;
-  int imageWidth = 0;
-  int imageHeight = 0;
 } oledStatus;
 
 static void oled_status(const char* line1, const char* line2, int progress);
@@ -277,6 +572,19 @@ static void oled_layout_main(void) {
 
 static void oled_update(void) {
   if (!showOLED) return;
+  // #region agent log
+  static int oledCallCount = 0;
+  oledCallCount++;
+  if (oledCallCount <= 3) {
+    Serial.printf("[DBG] H8: oled_update #%d, Wire clock=%lu Hz\n", oledCallCount, (unsigned long)Wire.getClock());
+    // Probe common SSD1306 addresses
+    for (uint8_t a : {(uint8_t)0x3C, (uint8_t)0x3D}) {
+      Wire.beginTransmission(a);
+      uint8_t e = Wire.endTransmission();
+      Serial.printf("[DBG] H8: OLED probe 0x%02X=%d\n", a, e);
+    }
+  }
+  // #endregion
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x10_tf);
 
@@ -314,28 +622,11 @@ static void oled_update(void) {
 
   u8g2.drawHLine(0, 11, 128);
 
-  char fillStr[24];
-  if (oledStatus.fillLevel >= 0 && oledStatus.lvlConf >= 0) {
-    snprintf(fillStr, sizeof(fillStr), "FILL: %.0f%% / %.2f", oledStatus.fillLevel, oledStatus.lvlConf);
-  } else {
-    snprintf(fillStr, sizeof(fillStr), "FILL: --.- / --");
-  }
-  u8g2.drawStr(0, 22, fillStr);
-  char matStr[24];
-  if (oledStatus.material.length() > 0 && oledStatus.matConf >= 0) {
-    String mat = oledStatus.material;
-    if (mat.length() > 10) mat = mat.substring(0, 10);
-    mat.toUpperCase();
-    snprintf(matStr, sizeof(matStr), "MAT : %s / %.2f", mat.c_str(), oledStatus.matConf);
-  } else {
-    snprintf(matStr, sizeof(matStr), "MAT : ---- / --");
-  }
-  u8g2.drawStr(0, 32, matStr);
   if (oledStatus.statusLine1.length() > 0) {
-    u8g2.drawStr(0, 43, oledStatus.statusLine1.c_str());
+    u8g2.drawStr(0, 22, oledStatus.statusLine1.c_str());
   }
   if (oledStatus.statusLine2.length() > 0) {
-    u8g2.drawStr(0, 53, oledStatus.statusLine2.c_str());
+    u8g2.drawStr(0, 32, oledStatus.statusLine2.c_str());
   }
   if (oledStatus.showProgress) {
     u8g2.drawFrame(0, 55, 128, 9);
@@ -348,6 +639,7 @@ static void oled_update(void) {
 }
 
 static void oled_status(const char* line1, const char* line2 = "", int progress = -1) {
+  if (!showOLED) return;
   oledStatus.statusLine1 = line1;
   oledStatus.statusLine2 = line2;
   if (progress >= 0) {
@@ -368,292 +660,12 @@ static void oled_splash(void) {
   u8g2.drawStr(0, 34, "|_\\___/\\__||_|_|_\\__,_\\__, \\__|");
   u8g2.drawStr(0, 42, "                      |___/");
   u8g2.setFont(u8g2_font_5x7_tf);
-  u8g2.drawStr(30, 58, "Container AI v1.2");
+  u8g2.drawStr(20, 58, "NB-SLPIS v1.0");
   u8g2.sendBuffer();
-}
-
-static void getGNSS(void) {
-  unsigned long startTime = millis();
-  gnssPositionIsStale = false;
-  while (millis() - startTime < (unsigned long)TIMEOUT_DURATION) {
-    if (isCycleTimeoutExceeded()) {
-      Serial.println("GNSS: Global cycle timeout, aborting");
-      break;
-    }
-    uint8_t numSatellites = gnss.getNumSatUsed();
-    if (numSatellites > 0) {
-      sLonLat_t lat = gnss.getLat();
-      sLonLat_t lon = gnss.getLon();
-      oled_status("GNSS", "fix OK", -1);
-      gnssLatitude = lat.latitudeDegree;
-      if ((char)lat.latDirection == 'S') gnssLatitude = -gnssLatitude;
-      gnssLongitude = lon.lonitudeDegree;
-      if ((char)lon.lonDirection == 'W') gnssLongitude = -gnssLongitude;
-      gnssCoordinatesValid = true;
-      gnssPositionIsStale = false;
-      gpsFixObtained = true;
-      saveGNSSToNVS(gnssLatitude, gnssLongitude);
-      return;
-    }
-    delay(5000);
-    char elapsed[16];
-    snprintf(elapsed, sizeof(elapsed), "%lu s", (unsigned long)((millis() - startTime) / 1000));
-    oled_status("GNSS time", elapsed, -1);
-  }
-  Serial.println("GNSS timeout - attempting NVS fallback...");
-  double fallbackLat, fallbackLon;
-  uint32_t age_sec;
-  if (loadGNSSFromNVS(fallbackLat, fallbackLon, age_sec) && age_sec < GNSS_MAX_STALE_AGE_SEC) {
-    gnssLatitude = fallbackLat;
-    gnssLongitude = fallbackLon;
-    gnssCoordinatesValid = true;
-    gnssPositionIsStale = true;
-    gpsFixObtained = false;
-    oled_status("GNSS", "NVS fallback", -1);
-    return;
-  }
-  oled_status("GNSS", "timeout no fix", -1);
-  gpsFixObtained = false;
-  gnssCoordinatesValid = false;
-  gnssPositionIsStale = false;
 }
 
 // Mutex so Serial output is not interleaved (Serial is not thread-safe)
 static SemaphoreHandle_t s_serialMutex = NULL;
-
-static camera_config_t s_camera_config;
-static bool s_camera_initialised = false;
-
-// Phase 1b: camera init with warm-up (no EI, no lib/deploy)
-static bool camera_init(void) {
-  if (s_camera_initialised) return true;
-
-  s_camera_config.ledc_channel = LEDC_CHANNEL_0;
-  s_camera_config.ledc_timer = LEDC_TIMER_0;
-  s_camera_config.pin_d0 = Y2_GPIO_NUM;
-  s_camera_config.pin_d1 = Y3_GPIO_NUM;
-  s_camera_config.pin_d2 = Y4_GPIO_NUM;
-  s_camera_config.pin_d3 = Y5_GPIO_NUM;
-  s_camera_config.pin_d4 = Y6_GPIO_NUM;
-  s_camera_config.pin_d5 = Y7_GPIO_NUM;
-  s_camera_config.pin_d6 = Y8_GPIO_NUM;
-  s_camera_config.pin_d7 = Y9_GPIO_NUM;
-  s_camera_config.pin_xclk = XCLK_GPIO_NUM;
-  s_camera_config.pin_pclk = PCLK_GPIO_NUM;
-  s_camera_config.pin_vsync = VSYNC_GPIO_NUM;
-  s_camera_config.pin_href = HREF_GPIO_NUM;
-  s_camera_config.pin_sccb_sda = SIOD_GPIO_NUM;
-  s_camera_config.pin_sccb_scl = SIOC_GPIO_NUM;
-  s_camera_config.pin_pwdn = PWDN_GPIO_NUM;
-  s_camera_config.pin_reset = RESET_GPIO_NUM;
-  s_camera_config.xclk_freq_hz = 20000000;
-  s_camera_config.pixel_format = PIXFORMAT_JPEG;
-
-  if (psramFound()) {
-    Serial.println("PSRAM found! Using optimized camera settings.");
-    s_camera_config.frame_size = FRAMESIZE_SVGA;
-    s_camera_config.jpeg_quality = 10;
-    s_camera_config.fb_count = 2;
-    s_camera_config.fb_location = CAMERA_FB_IN_PSRAM;
-    s_camera_config.grab_mode = CAMERA_GRAB_LATEST;
-  } else {
-    Serial.println("No PSRAM found. Using lower settings.");
-    s_camera_config.frame_size = FRAMESIZE_QVGA;
-    s_camera_config.jpeg_quality = 12;
-    s_camera_config.fb_count = 1;
-  }
-
-  Serial.println("Initializing camera...");
-  esp_err_t err = esp_camera_init(&s_camera_config);
-  if (err != ESP_OK) {
-    Serial.printf("Camera init failed with error 0x%x\n", err);
-    return false;
-  }
-  Serial.println("Camera initialized successfully!");
-
-  camera_sensor_t* s = esp_camera_sensor_get();
-  if (s) {
-    if (s->id.PID == OV3660_PID) {
-      s->set_vflip(s, 1);
-      s->set_brightness(s, 1);
-      s->set_saturation(s, 0);
-    }
-    s->set_brightness(s, 0);
-    s->set_contrast(s, 0);
-    s->set_saturation(s, 0);
-    s->set_special_effect(s, 0);
-    s->set_whitebal(s, 1);
-    s->set_awb_gain(s, 1);
-    s->set_wb_mode(s, 0);
-    s->set_exposure_ctrl(s, 1);
-    s->set_aec2(s, 1);
-    s->set_ae_level(s, 0);
-    s->set_aec_value(s, 300);
-    s->set_gain_ctrl(s, 1);
-    s->set_agc_gain(s, 0);
-    s->set_gainceiling(s, (gainceiling_t)2);
-    s->set_bpc(s, 1);
-    s->set_wpc(s, 1);
-    s->set_raw_gma(s, 1);
-    s->set_lenc(s, 1);
-    s->set_hmirror(s, 0);
-    s->set_vflip(s, 1);
-    s->set_dcw(s, 1);
-    s->set_colorbar(s, 0);
-  }
-
-  // Warm-up for AEC
-  Serial.printf("Warming up camera (%d frames, %dms timeout)...\n", WARMUP_TARGET_FRAMES, WARMUP_TIMEOUT_MS);
-  unsigned long warmupStart = millis();
-  int successfulFrames = 0;
-  int nullFrames = 0;
-  int consecutiveNulls = 0;
-  bool warmupSuccess = true;
-
-  for (int i = 0; i < WARMUP_TARGET_FRAMES; i++) {
-    if (millis() - warmupStart > (unsigned long)WARMUP_TIMEOUT_MS) {
-      Serial.printf("WARMUP TIMEOUT after %d frames\n", successfulFrames);
-      warmupSuccess = false;
-      break;
-    }
-    if (consecutiveNulls >= MAX_CONSECUTIVE_NULL_FRAMES) {
-      Serial.printf("WARMUP FAIL: %d consecutive null frames\n", consecutiveNulls);
-      warmupSuccess = false;
-      break;
-    }
-    camera_fb_t* fb = esp_camera_fb_get();
-    if (fb) {
-      esp_camera_fb_return(fb);
-      successfulFrames++;
-      consecutiveNulls = 0;
-      if (successfulFrames % 10 == 0) {
-        Serial.printf("AEC warm-up: %d/%d (nulls: %d)\n", successfulFrames, WARMUP_TARGET_FRAMES, nullFrames);
-      }
-    } else {
-      nullFrames++;
-      consecutiveNulls++;
-    }
-    delay(WARMUP_FRAME_DELAY_MS);
-  }
-
-  Serial.printf("Warm-up done: %d/%d frames in %lums\n", successfulFrames, WARMUP_TARGET_FRAMES, millis() - warmupStart);
-  s_camera_initialised = true;
-  is_initialised = true;
-  return true;
-}
-
-#if !defined(EI_CLASSIFIER_SENSOR) || EI_CLASSIFIER_SENSOR != EI_CLASSIFIER_SENSOR_CAMERA
-#error "Invalid model for current sensor"
-#endif
-
-static bool crop_top_portion_rgb888(uint8_t* input_buf, uint32_t input_width, uint32_t input_height,
-                                    uint8_t* output_buf, int crop_percent) {
-  if (input_buf == nullptr || output_buf == nullptr) return false;
-  if (crop_percent <= 0 || crop_percent >= 100) {
-    memcpy(output_buf, input_buf, input_width * input_height * 3);
-    return true;
-  }
-  uint32_t crop_pixels = (input_height * (uint32_t)crop_percent) / 100;
-  uint32_t new_height = input_height - crop_pixels;
-  if (new_height == 0) return false;
-  size_t row_bytes = (size_t)input_width * 3;
-  size_t bytes_to_copy = (size_t)new_height * row_bytes;
-  uint8_t* src_ptr = input_buf + ((size_t)crop_pixels * row_bytes);
-  memmove(output_buf, src_ptr, bytes_to_copy);
-  return true;
-}
-
-static int ei_camera_get_data(size_t offset, size_t length, float* out_ptr) {
-  if (snapshot_buf == nullptr || out_ptr == nullptr) return -1;
-  size_t pixel_ix = offset * 3;
-  size_t pixels_left = length;
-  size_t out_ptr_ix = 0;
-  while (pixels_left != 0) {
-    out_ptr[out_ptr_ix] = (float)((snapshot_buf[pixel_ix + 2] << 16) + (snapshot_buf[pixel_ix + 1] << 8) + snapshot_buf[pixel_ix]);
-    out_ptr_ix++;
-    pixel_ix += 3;
-    pixels_left--;
-  }
-  return 0;
-}
-
-bool ei_camera_capture(uint32_t img_width, uint32_t img_height, uint8_t* out_buf) {
-  bool do_resize = false;
-  if (!is_initialised) {
-    ei_printf("ERR: Camera is not initialized\r\n");
-    return false;
-  }
-  if (out_buf == nullptr) return false;
-  snapshot_buf = out_buf;  // ei_camera_get_data reads from global snapshot_buf
-  camera_fb_t* fb = esp_camera_fb_get();
-  if (!fb) {
-    ei_printf("Camera capture failed\n");
-    return false;
-  }
-  if (classificationPhoto != nullptr) {
-    heap_caps_free(classificationPhoto);
-    classificationPhoto = nullptr;
-  }
-  classificationPhotoSize = fb->len;
-  oledStatus.imageWidth = fb->width;
-  oledStatus.imageHeight = fb->height;
-  classificationPhoto = (uint8_t*)heap_caps_malloc(classificationPhotoSize, MALLOC_CAP_SPIRAM);
-  if (classificationPhoto != nullptr) {
-    memcpy(classificationPhoto, fb->buf, classificationPhotoSize);
-  } else {
-    classificationPhotoSize = 0;
-  }
-  bool converted = fmt2rgb888(fb->buf, fb->len, PIXFORMAT_JPEG, out_buf);
-  esp_camera_fb_return(fb);
-  if (!converted) {
-    ei_printf("Conversion failed\n");
-    return false;
-  }
-  if (topCropPercent > 0) {
-    if (!crop_top_portion_rgb888(out_buf, EI_CAMERA_RAW_FRAME_BUFFER_COLS,
-                                 EI_CAMERA_RAW_FRAME_BUFFER_ROWS, out_buf, topCropPercent)) {
-      return false;
-    }
-    uint32_t crop_pixels = (EI_CAMERA_RAW_FRAME_BUFFER_ROWS * (uint32_t)topCropPercent) / 100;
-    uint32_t new_height = EI_CAMERA_RAW_FRAME_BUFFER_ROWS - crop_pixels;
-    if (img_width != EI_CAMERA_RAW_FRAME_BUFFER_COLS || img_height != new_height) {
-      do_resize = true;
-    }
-  } else {
-    if (img_width != EI_CAMERA_RAW_FRAME_BUFFER_COLS || img_height != EI_CAMERA_RAW_FRAME_BUFFER_ROWS) {
-      do_resize = true;
-    }
-  }
-  if (do_resize) {
-    uint32_t actual_height = EI_CAMERA_RAW_FRAME_BUFFER_ROWS;
-    if (topCropPercent > 0) {
-      uint32_t crop_pixels = (EI_CAMERA_RAW_FRAME_BUFFER_ROWS * (uint32_t)topCropPercent) / 100;
-      actual_height = EI_CAMERA_RAW_FRAME_BUFFER_ROWS - crop_pixels;
-    }
-    ei::image::processing::crop_and_interpolate_rgb888(
-        out_buf, EI_CAMERA_RAW_FRAME_BUFFER_COLS, actual_height,
-        out_buf, img_width, img_height);
-  }
-  return true;
-}
-
-static int get_signal_data_785968(size_t offset, size_t length, float* out_ptr) {
-  return ei_camera_get_data(offset, length, out_ptr);
-}
-static int get_signal_data_785971(size_t offset, size_t length, float* out_ptr) {
-  return ei_camera_get_data(offset, length, out_ptr);
-}
-
-// Phase 2b: camera deinit (called from enterSleepMode)
-void ei_camera_deinit(void) {
-  esp_err_t err = esp_camera_deinit();
-  if (err != ESP_OK) {
-    ei_printf("Camera deinit failed\n");
-    return;
-  }
-  is_initialised = false;
-  s_camera_initialised = false;
-}
 
 static void configurePSM(void);
 static void prepareModuleForPSM(void);
@@ -674,33 +686,20 @@ static void enterSleepMode(void) {
   WiFi.mode(WIFI_OFF);
   btStop();
 
-  // 2) Deinit camera
-  Serial.println("Deinitializing camera...");
-  ei_camera_deinit();
-  delay(100);
-
-  // 3) Sleep timer
+  // 2) Sleep timer
   esp_sleep_enable_timer_wakeup((uint64_t)customSleepDuration * uS_TO_S_FACTOR);
   Serial.printf("Setup ESP32 to sleep for %d seconds\n", customSleepDuration);
 
-  // 4) OLED sleep message
+  // 3) OLED sleep message
   char sleepMsg[24];
   snprintf(sleepMsg, sizeof(sleepMsg), "Sleep %ds", customSleepDuration);
   oled_status("SLEEPING...", sleepMsg, -1);
 
-  // 5) VDD_POWER off (camera and peripherals)
-  Serial.println("Turning VDD_POWER OFF");
-  digitalWrite(VDD_POWER, LOW);
-  rtc_gpio_hold_en((gpio_num_t)VDD_POWER);
-
-  // 6) Free classification photo
-  if (classificationPhoto != nullptr) {
-    heap_caps_free(classificationPhoto);
-    classificationPhoto = nullptr;
-    classificationPhotoSize = 0;
-    Serial.println("Cleaned up classification photo");
-  }
-
+  // 4) Power down switchable peripherals before deep sleep
+  // LD_SWCH_1: camera + GNSS
+  // LD_SWCH_2: SLPIS, DS18B20, ADS1115, OLED
+  digitalWrite(LD_SWCH_1, LOW);
+  digitalWrite(LD_SWCH_2, LOW);
   delay(100);
   Serial.println("Going to sleep now");
   Serial.flush();
@@ -974,8 +973,8 @@ static void initializeModule(void) {
   Serial.println("Rebooting module...");
   oled_status("module reboot", "wait", -1);
   sendATCommand("AT&F0", 1000);
-  Serial.println("Configuring APN (iot.1nce.net)...");
-  sendATCommand("AT+QCGDEFCONT=\"IP\",\"iot.1nce.net\"", 2000);
+  Serial.println("Configuring APN (sensor.net, Honzova simka)..."); //simky od Honzy sensor.net; moje simky iot.1nce.net
+  sendATCommand("AT+QCGDEFCONT=\"IP\",\"sensor.net\"", 2000);
   sendATCommand("AT+NRB", 1000);
   Serial.println("Waiting for module reboot...");
   delay(4000);
@@ -1007,37 +1006,62 @@ static void initializeModule(void) {
 
   String CEREGresponse;
   int ceregChecks = 0;
-  const int MAX_CEREG_CHECKS = 150;
+  const int MAX_CEREG_CHECKS = 300;  // 300 * 2s = 10 min (new modules may need longer)
   bool registered = false;
+  bool registrationDenied = false;
   do {
     ceregChecks++;
     CEREGresponse = sendATCommand("AT+CEREG?", 2000);
-    if (CEREGresponse.indexOf(",1") != -1 && CEREGresponse.indexOf("+CEREG:") != -1) {
-      int ceregPos = CEREGresponse.indexOf("+CEREG:");
+
+    // Parse CEREG stat: 0=not searching, 1=home, 2=searching, 3=denied, 5=roaming
+    int ceregStat = -1;
+    int ceregPos = CEREGresponse.indexOf("+CEREG:");
+    if (ceregPos != -1) {
       int commaPos = CEREGresponse.indexOf(',', ceregPos);
-      if (commaPos != -1 && CEREGresponse.charAt(commaPos + 1) == '1') {
-        registered = true;
-        oled_status("network home", "OK", -1);
-        break;
+      if (commaPos != -1 && commaPos + 1 < (int)CEREGresponse.length()) {
+        ceregStat = CEREGresponse.charAt(commaPos + 1) - '0';
       }
     }
-    if (CEREGresponse.indexOf(",5") != -1 && CEREGresponse.indexOf("+CEREG:") != -1) {
-      int ceregPos = CEREGresponse.indexOf("+CEREG:");
-      int commaPos = CEREGresponse.indexOf(',', ceregPos);
-      if (commaPos != -1 && CEREGresponse.charAt(commaPos + 1) == '5') {
-        registered = true;
-        oled_status("network roam", "OK", -1);
-        break;
+
+    if (ceregStat == 1) {
+      registered = true;
+      oled_status("network home", "OK", -1);
+      break;
+    }
+    if (ceregStat == 5) {
+      registered = true;
+      oled_status("network roam", "OK", -1);
+      break;
+    }
+    if (ceregStat == 3) {
+      registrationDenied = true;
+      Serial.println("ERROR: Registration denied by network");
+      break;
+    }
+
+    // Every 5 checks (~10s): log progress so user sees module is trying
+    if (ceregChecks % 5 == 1) {
+      String cgattResp = sendATCommand("AT+CGATT?", 1000);
+      int cgatt = (cgattResp.indexOf("+CGATT: 1") != -1) ? 1 : 0;
+      const char* ceregStr = (ceregStat == 2) ? "searching" : (ceregStat == 0) ? "idle" : "?";
+      Serial.printf("  [%d/%d] CEREG: %d (%s), CGATT: %d\n",
+                    ceregChecks, MAX_CEREG_CHECKS, ceregStat, ceregStr, cgatt);
+      if (ceregStat == 2) {
+        oled_status("searching", String(ceregChecks).c_str(), -1);
       }
     }
+
     delay(2000);
-  } while (!registered && ceregChecks < MAX_CEREG_CHECKS);
+  } while (!registered && !registrationDenied && ceregChecks < MAX_CEREG_CHECKS);
 
   if (registered) {
     Serial.println("Network registered successfully!");
     String cgpaddrVerify = sendATCommand("AT+CGPADDR", 1000);
+  } else if (registrationDenied) {
+    Serial.println("ERROR: Registration denied by network");
+    oled_status("network", "denied", -1);
   } else {
-    Serial.println("ERROR: Failed to register on network");
+    Serial.println("ERROR: Failed to register on network (timeout)");
     oled_status("network", "error timeout", -1);
   }
   String cgattResponse = sendATCommand("AT+CGATT?", 1000);
@@ -1084,21 +1108,6 @@ static void readBatteryStatus(void) {
   }
   oledStatus.batteryPercent = batteryPercentage;
 }
-static void readSHT30Sensor(void) {
-  if (!useSHT30) return;
-  float t = sht30.getTemperatureC();
-  float h = sht30.getHumidityRH();
-  if (isnan(t) || isnan(h)) {
-    sensorDataValid = false;
-    return;
-  }
-  if (h < 0.0f) h = 0.0f;
-  if (h > 100.0f) h = 100.0f;
-  sensorData.temperature = t;
-  sensorData.humidity = h;
-  sensorDataValid = true;
-}
-
 // Phase 2b: OLED transmit status (legacy name)
 static void oled_layout_transmit(const char* status) {
   oled_status(status, "", -1);
@@ -1175,6 +1184,124 @@ static void initializeDeviceIdentity(void) {
   nvs_close(nvs_handle);
 }
 
+// ---- Telemetry persistence (NVS) ----
+// Goal: read sensors -> store payload to NVS -> send via modem.
+// If sending fails (network/modem), keep the last payload and retry next wake.
+#define NVS_NAMESPACE_TELEMETRY "telemetry"
+#define NVS_KEY_PENDING_ASCII   "pending_ascii"
+#define NVS_KEY_PENDING_MID     "pending_mid"
+#define NVS_KEY_PENDING_UPTIME  "pending_uptime"
+
+static bool nvsSavePendingTelemetry(const String& asciiPayload, const char* mid, uint32_t uptimeMs) {
+  nvs_handle_t h;
+  if (nvs_open(NVS_NAMESPACE_TELEMETRY, NVS_READWRITE, &h) != ESP_OK) return false;
+  esp_err_t e1 = nvs_set_str(h, NVS_KEY_PENDING_ASCII, asciiPayload.c_str());
+  esp_err_t e2 = nvs_set_str(h, NVS_KEY_PENDING_MID, mid);
+  esp_err_t e3 = nvs_set_u32(h, NVS_KEY_PENDING_UPTIME, uptimeMs);
+  esp_err_t ec = nvs_commit(h);
+  nvs_close(h);
+  return (e1 == ESP_OK && e2 == ESP_OK && e3 == ESP_OK && ec == ESP_OK);
+}
+
+static bool nvsLoadPendingTelemetry(String& outAscii, String& outMid, uint32_t& outUptime) {
+  outAscii = "";
+  outMid = "";
+  outUptime = 0;
+  nvs_handle_t h;
+  if (nvs_open(NVS_NAMESPACE_TELEMETRY, NVS_READONLY, &h) != ESP_OK) return false;
+
+  size_t len = 0;
+  if (nvs_get_str(h, NVS_KEY_PENDING_ASCII, nullptr, &len) != ESP_OK || len < 2) {
+    nvs_close(h);
+    return false;
+  }
+  char* buf = (char*)malloc(len);
+  if (!buf) {
+    nvs_close(h);
+    return false;
+  }
+  if (nvs_get_str(h, NVS_KEY_PENDING_ASCII, buf, &len) != ESP_OK) {
+    free(buf);
+    nvs_close(h);
+    return false;
+  }
+  outAscii = String(buf);
+  free(buf);
+
+  // mid (optional but expected)
+  len = 0;
+  if (nvs_get_str(h, NVS_KEY_PENDING_MID, nullptr, &len) == ESP_OK && len > 1) {
+    char* mbuf = (char*)malloc(len);
+    if (mbuf) {
+      if (nvs_get_str(h, NVS_KEY_PENDING_MID, mbuf, &len) == ESP_OK) outMid = String(mbuf);
+      free(mbuf);
+    }
+  }
+
+  (void)nvs_get_u32(h, NVS_KEY_PENDING_UPTIME, &outUptime);
+  nvs_close(h);
+  return true;
+}
+
+static void nvsClearPendingTelemetry(void) {
+  nvs_handle_t h;
+  if (nvs_open(NVS_NAMESPACE_TELEMETRY, NVS_READWRITE, &h) != ESP_OK) return;
+  nvs_erase_key(h, NVS_KEY_PENDING_ASCII);
+  nvs_erase_key(h, NVS_KEY_PENDING_MID);
+  nvs_erase_key(h, NVS_KEY_PENDING_UPTIME);
+  nvs_commit(h);
+  nvs_close(h);
+}
+
+static bool loadScl3300ZeroFromNVS(void) {
+  nvs_handle_t h;
+  if (nvs_open(NVS_NAMESPACE_SCL3300_CAL, NVS_READONLY, &h) != ESP_OK)
+    return false;
+  size_t len = sizeof(zeroAngX);
+  bool ok = (nvs_get_blob(h, "zero_ang_x", &zeroAngX, &len) == ESP_OK);
+  len = sizeof(zeroAngY);
+  ok = ok && (nvs_get_blob(h, "zero_ang_y", &zeroAngY, &len) == ESP_OK);
+  len = sizeof(zeroAngZ);
+  ok = ok && (nvs_get_blob(h, "zero_ang_z", &zeroAngZ, &len) == ESP_OK);
+  nvs_close(h);
+  scl3300ZeroValid = ok;
+  return ok;
+}
+
+static bool readScl3300Tilt(void) {
+  static bool spiInclinometerInit = false;
+  if (!spiInclinometerInit) {
+    SPI.begin(SCL3300_SCK, SCL3300_MISO, SCL3300_MOSI, -1);
+    if (!inclinometer.begin(SCL3300_CSB)) {
+      scl3300DataValid = false;
+      return false;
+    }
+    inclinometer.setMode(4);
+    spiInclinometerInit = true;
+  }
+
+  if (!inclinometer.available()) {
+    scl3300DataValid = false;
+    return false;
+  }
+  double ax = inclinometer.getTiltLevelOffsetAngleX();
+  double ay = inclinometer.getTiltLevelOffsetAngleY();
+  double az = inclinometer.getTiltLevelOffsetAngleZ();
+  double tc = inclinometer.getCalculatedTemperatureCelsius();
+  if (scl3300ZeroValid) {
+    lastTiltX = (float)(ax - (double)zeroAngX);
+    lastTiltY = (float)(ay - (double)zeroAngY);
+    lastTiltZ = (float)(az - (double)zeroAngZ);
+  } else {
+    lastTiltX = (float)ax;
+    lastTiltY = (float)ay;
+    lastTiltZ = (float)az;
+  }
+  lastTempC = (float)tc;
+  scl3300DataValid = true;
+  return true;
+}
+
 static String asciiToHex(const String& ascii) {
   String hex;
   hex.reserve(ascii.length() * 2);
@@ -1199,28 +1326,45 @@ static String bufferToHex(const uint8_t* data, size_t length) {
 
 static String buildLineProtocolASCII(void) {
   String lineProtocol;
-  lineProtocol.reserve(200);
-  lineProtocol = "gps_data,device=esp32 ";
-  lineProtocol += "fix=" + String(gpsFixObtained ? 1 : 0) + ",";
-  lineProtocol += "temp=" + String(sensorDataValid ? sensorData.temperature : NAN, 1) + ",";
-  lineProtocol += "hum=" + String(sensorDataValid ? sensorData.humidity : NAN, 1) + ",";
-  lineProtocol += "lat=" + String(gnssCoordinatesValid ? gnssLatitude : NAN, 6) + ",";
-  lineProtocol += "lon=" + String(gnssCoordinatesValid ? gnssLongitude : NAN, 6) + ",";
+  lineProtocol.reserve(320);
+  lineProtocol = "telemetry,device=esp32 ";
   lineProtocol += "bat=" + String(batteryPercentage) + ",";
-  lineProtocol += "fill=" + String(fillLevel) + ",";
-  lineProtocol += "mat=\"" + detectedMaterial + "\",";
-  lineProtocol += "lvl_conf=" + String(levelConfidence, 3) + ",";
-  lineProtocol += "mat_conf=" + String(materialConfidence, 3) + ",";
-  lineProtocol += "all_conf=" + String(overallConfidence, 3) + ",";
-  for (int i = 0; i < 13; i++) {
-    if (materialClassConfidences[i] > 0.001f) {
-      const char* names[] = {"aac_conf", "asphalt_conf", "bricks_conf", "concrete_conf", "empty_conf",
-                             "glass_conf", "gypsum_conf", "misc_conf", "polystyrene_conf", "soil_conf",
-                             "steel_conf", "wood_conf", "wool_conf"};
-      lineProtocol += String(names[i]) + "=" + String(materialClassConfidences[i], 3) + ",";
-    }
+  lineProtocol += "sig1=" + String(lastSig1V, 3) + ",";
+  lineProtocol += "sig3=" + String(lastSig3V, 3) + ",";
+  lineProtocol += "sig1_mm=" + String(CALIBRATION_K_SIG1 * lastSig1V, 3) + ",";
+  lineProtocol += "sig3_mm=" + String(CALIBRATION_K_SIG3 * lastSig3V, 3) + ",";
+  float tx = scl3300DataValid ? lastTiltX : 999.0f;
+  float ty = scl3300DataValid ? lastTiltY : 999.0f;
+  float tz = scl3300DataValid ? lastTiltZ : 999.0f;
+  float tc = scl3300DataValid ? lastTempC : 999.0f;
+  lineProtocol += "tilt_x=" + String(tx, 3) + ",";
+  lineProtocol += "tilt_y=" + String(ty, 3) + ",";
+  lineProtocol += "tilt_z=" + String(tz, 3) + ",";
+  lineProtocol += "temp_c=" + String(tc, 1) + ",";
+
+  // GNSS (latest fix since wake). Keep fields present even when invalid.
+  lineProtocol += "gnss_valid=" + String(g_gnssLastFix.valid ? 1 : 0) + ",";
+  if (g_gnssLastFix.valid) {
+    lineProtocol += "gnss_lat=" + String(g_gnssLastFix.lat_deg, 7) + ",";
+    lineProtocol += "gnss_lon=" + String(g_gnssLastFix.lon_deg, 7) + ",";
+    lineProtocol += "gnss_alt_m=" + String(g_gnssLastFix.altitude_m, 2) + ",";
+    lineProtocol += "gnss_sats=" + String(g_gnssLastFix.sats_used) + ",";
+    lineProtocol += "gnss_hdop=" + String(g_gnssLastFix.hdop, 2) + ",";
+    lineProtocol += "gnss_spd_kn=" + String(g_gnssLastFix.speed_knots, 2) + ",";
+    lineProtocol += "gnss_course=" + String(g_gnssLastFix.course_deg, 1) + ",";
+  } else {
+    lineProtocol += "gnss_lat=999,";
+    lineProtocol += "gnss_lon=999,";
+    lineProtocol += "gnss_alt_m=999,";
+    lineProtocol += "gnss_sats=0,";
+    lineProtocol += "gnss_hdop=999,";
+    lineProtocol += "gnss_spd_kn=0,";
+    lineProtocol += "gnss_course=0,";
   }
-  if (lineProtocol.endsWith(",")) lineProtocol.remove(lineProtocol.length() - 1);
+
+  lineProtocol += "ts=" + String(millis()) + ",";
+  lineProtocol += "mid=\"" + String(measurement_id) + "\",";
+  lineProtocol += "did=" + String((unsigned long long)device_id, HEX);
   return lineProtocol;
 }
 
@@ -1285,11 +1429,10 @@ static void parseAndApplyCommand(const String& jsonData) {
   }
 }
 
-static bool sendPhotoOverTCP(const uint8_t* buffer, size_t length) {
-  Serial.println("sendPhotoOverTCP() starting...");
+static bool sendTelemetryOverTCP(const String& telemetryAscii, const char* midForHeader) {
+  Serial.println("sendTelemetryOverTCP() starting...");
   oled_status("Starting TCP...", "", 0);
-  generateMeasurementId();
-  Serial.printf("Measurement ID: %s\n", measurement_id);
+  Serial.printf("Measurement ID: %s\n", midForHeader);
 
   if (!moduleInitialized) {
     oled_layout_transmit("Init module...");
@@ -1315,13 +1458,12 @@ static bool sendPhotoOverTCP(const uint8_t* buffer, size_t length) {
   oled_status("TCP Connected", "", 5);
 
   oled_status("Sending telemetry", "", 10);
-  String lineProtocolASCII = buildLineProtocolASCII();
-  String lineProtocolHex = asciiToHex(lineProtocolASCII);
+  String lineProtocolHex = asciiToHex(telemetryAscii);
   String header = "CORRELATION_HEADER\n";
+  header += "app:structural-sensor\n";
   header += "device_id:" + String((unsigned long long)device_id, HEX) + "\n";
-  header += "measurement_id:" + String(measurement_id) + "\n";
+  header += "measurement_id:" + String(midForHeader) + "\n";
   header += "timestamp:" + String(millis()) + "\n";
-  header += "image_size:" + String(length) + "\n";
   header += "telemetry:" + lineProtocolHex + "\n";
   header += "END_HEADER\n";
   String headerHex = asciiToHex(header);
@@ -1330,77 +1472,28 @@ static bool sendPhotoOverTCP(const uint8_t* buffer, size_t length) {
   if (!waitForSendResult(10000, headerResponse)) {
     Serial.println("Header SEND FAIL");
     oled_status("TELEMETRY FAIL", "", -1);
+    sendATCommand("AT+QICLOSE=" + String(connectID), 3000);
     return false;
   }
-  Serial.println("Correlation header sent.");
-  delay(1000);
+  Serial.println("Telemetry sent.");
+  delay(500);
 
-  const size_t CHUNK_SIZE = 1400;
-  size_t offset = 0;
-  int totalChunks = (length + CHUNK_SIZE - 1) / CHUNK_SIZE;
-  char imageInfoStr[24];
-  snprintf(imageInfoStr, sizeof(imageInfoStr), "Image %dx%d", oledStatus.imageWidth, oledStatus.imageHeight);
-
-  const uint8_t BGN_MARKER[] = {0x00, 0x00, 0x00, 0x00};
-  String bgnMarkerHex = bufferToHex(BGN_MARKER, 4);
-  String bgnCmd = String("AT+QISENDEX=") + String(connectID) + ",4,\"" + bgnMarkerHex + "\"";
-  String bgnResponse = sendATCommand(bgnCmd, 1000);
-  if (!waitForSendResult(5000, bgnResponse)) {
-    oled_status("IMAGE FAIL", "Marker error", -1);
-    return false;
-  }
-
-  while (offset < length) {
-    size_t thisChunkSize = (length - offset) < CHUNK_SIZE ? (length - offset) : CHUNK_SIZE;
-    int currentChunk = (int)(offset / CHUNK_SIZE) + 1;
-    String hexChunk = bufferToHex(buffer + offset, thisChunkSize);
-    String sendCmd = String("AT+QISENDEX=") + String(connectID) + "," + String(thisChunkSize) + ",\"" + hexChunk + "\"";
-    bool sent = false;
-    for (int attempt = 0; attempt < 5 && !sent; attempt++) {
-      modemFlushInput(5);
-      String chunkResponse = sendATCommand(sendCmd, 2000);
-      sent = waitForSendResult(10000, chunkResponse);
-      if (!sent) delay(500 * (attempt + 1));
+  if (waitForServerResponse) {
+    oled_status("Waiting for", "server...", -1);
+    String serverResponse;
+    if (receiveFromTCP(connectID, serverResponse, TCP_RECV_TIMEOUT_MS)) {
+      Serial.println("Server response: " + serverResponse);
+      parseAndApplyCommand(serverResponse);
+    } else {
+      Serial.println("No response from server (timeout)");
+      oled_status("No server", "response", -1);
+      delay(1000);
     }
-    if (!sent) {
-      Serial.printf("Failed to send chunk %d\n", currentChunk);
-      char failChunkStr[24];
-      snprintf(failChunkStr, sizeof(failChunkStr), "Chunk %d", currentChunk);
-      oled_status("IMAGE FAIL", failChunkStr, -1);
-      sendATCommand("AT+QICLOSE=" + String(connectID), 3000);
-      return false;
-    }
-    int chunkPercent = 15 + (currentChunk * 80 / totalChunks);
-    char chunkInfo[24];
-    snprintf(chunkInfo, sizeof(chunkInfo), "Chunk %d/%d", currentChunk, totalChunks);
-    oled_status(imageInfoStr, chunkInfo, chunkPercent);
-    offset += thisChunkSize;
-    if (offset >= length) delay(3000);
-    else if (length - offset < (CHUNK_SIZE * 3)) delay(500);
-    else delay(20);
-  }
-  delay(5000);
-
-  const uint8_t END_MARKER[] = {0xFF, 0xFF, 0xFF, 0xFF};
-  String endMarkerHex = bufferToHex(END_MARKER, 4);
-  String endCmd = String("AT+QISENDEX=") + String(connectID) + ",4,\"" + endMarkerHex + "\"";
-  String endResponse = sendATCommand(endCmd, 5000);
-  waitForSendResult(10000, endResponse);
-  delay(2000);
-
-  // Wait for server response (bidirectional communication)
-  oled_status("Waiting for", "server...", -1);
-  String serverResponse;
-  if (receiveFromTCP(connectID, serverResponse, TCP_RECV_TIMEOUT_MS)) {
-    Serial.println("Server response: " + serverResponse);
-    parseAndApplyCommand(serverResponse);
   } else {
-    Serial.println("No response from server (timeout)");
-    oled_status("No server", "response", -1);
-    delay(1000);
+    Serial.println("Skipping server response wait (power save)");
   }
 
-  oled_status(imageInfoStr, "Closing", 98);
+  oled_status("Closing", "", 98);
   sendATCommand("AT+QICLOSE=" + String(connectID), 3000);
   oled_status("TX Complete!", "", 100);
   return true;
@@ -1413,12 +1506,53 @@ static void runMainJob(void) {
     enterSleepMode();
     return;
   }
-  readSHT30Sensor();
   readBatteryStatus();
+  Serial.printf("Battery=%d%%\n", batteryPercentage);
   Serial.println("Starting main job - BC95 modem already initialized.");
+  initI2CBusOnce();
+
+  // GNSS: read on every wake, but keep only the latest fix since wake.
+  // NOTE: since GNSS is power-cycled by LD_SWCH_1, this is a cold-start each wake.
+  oled_status("GNSS...", "acquire", 0);
+  GnssFix fix;
+  bool gotFix = gnssReadLatestFixSinceWake(fix, GNSS_ACQUIRE_TIMEOUT_MS);
+  g_gnssLastFix = fix;
+  if (gotFix) {
+    Serial.printf("[GNSS] Fix: lat=%.7f lon=%.7f alt=%.2fm sats=%d hdop=%.2f\n",
+                  g_gnssLastFix.lat_deg, g_gnssLastFix.lon_deg, g_gnssLastFix.altitude_m,
+                  g_gnssLastFix.sats_used, g_gnssLastFix.hdop);
+    oled_status("GNSS", "OK", 5);
+  } else {
+    Serial.println("[GNSS] No valid fix within timeout");
+    oled_status("GNSS", "NO FIX", 5);
+  }
+
   initializeModule();
 
-  if (useGNSS) getGNSS();
+  if (ads1115_initialized) {
+    float sig1V, sig3V;
+    if (readADS1115Signals(sig1V, sig3V)) {
+      lastSig1V = sig1V;
+      lastSig3V = sig3V;
+      Serial.printf("SIG1=%.3fmm SIG3=%.3fmm\n",
+                    CALIBRATION_K_SIG1 * sig1V, CALIBRATION_K_SIG3 * sig3V);
+    } else {
+      Serial.println("[WARN] ADS read failed this cycle; keeping last values");
+    }
+  } else {
+    Serial.println("[WARN] ADS not initialized; skipping signal read");
+  }
+
+  static bool scl3300ZeroLoaded = false;
+  if (!scl3300ZeroLoaded) {
+    loadScl3300ZeroFromNVS();
+    scl3300ZeroLoaded = true;
+  }
+  if (readScl3300Tilt()) {
+    Serial.printf("Tilt X=%.3f Y=%.3f Z=%.3f T=%.1f C\n", lastTiltX, lastTiltY, lastTiltZ, lastTempC);
+  } else {
+    Serial.println("SCL3300 read failed (tilt/temp will be 999 in telemetry)");
+  }
 
   updateOledSignalFromCSQ();
   int netHour = -1, netMin = -1;
@@ -1429,156 +1563,61 @@ static void runMainJob(void) {
   }
   oled_update();
 
-  if (doCameraTCPJob) {
-    if (classificationPhoto != nullptr && classificationPhotoSize > 0) {
-      Serial.println("Using classification photo for transmission");
-      oled_layout_transmit("Send photo...");
-      bool sendSuccess = sendPhotoOverTCP(classificationPhoto, classificationPhotoSize);
-      heap_caps_free(classificationPhoto);
-      classificationPhoto = nullptr;
-      classificationPhotoSize = 0;
-      if (sendSuccess) {
-        Serial.println("Classification photo transmitted successfully");
-        oled_layout_transmit("PHOTO SENT OK");
-      } else {
-        Serial.println("WARNING: Photo transmission FAILED");
-        oled_layout_transmit("PHOTO TX FAIL");
-      }
+  // ---- Persist + send telemetry ----
+  // 1) If something is pending in NVS, try to send it first.
+  // Per requirement: keep ONLY the last pending item. So if this send fails,
+  // we will overwrite the pending item with the new measurement from this wake.
+  String pendingAscii, pendingMid;
+  uint32_t pendingUptime = 0;
+  bool hasPending = nvsLoadPendingTelemetry(pendingAscii, pendingMid, pendingUptime);
+  if (hasPending) {
+    Serial.printf("Pending telemetry found in NVS (mid=%s, uptime=%u). Will try to send first.\n",
+                  pendingMid.c_str(), (unsigned)pendingUptime);
+    oled_layout_transmit("TX pending...");
+    bool ok = sendTelemetryOverTCP(pendingAscii, pendingMid.c_str());
+    if (ok) {
+      Serial.println("Pending telemetry transmitted successfully");
+      nvsClearPendingTelemetry();
+      oled_layout_transmit("TX OK");
     } else {
-      Serial.println("No classification photo available");
-      oled_layout_transmit("NO PHOTO");
+      Serial.println("WARNING: Pending telemetry TX failed (will be replaced by newest reading)");
+      oled_layout_transmit("TX FAIL");
+      // continue; we'll generate a new MID and overwrite pending below
     }
   }
-}
 
-void checkHighConfidenceAndSleep(ei_impulse_result_t* result) {
-  float maxConfidence = 0.0f;
-  bool foundHighConfidence = false;
-  for (uint16_t i = 0; i < impulse_785968_1.label_count; i++) {
-    if (result->classification[i].value >= 0.3f && result->classification[i].value > maxConfidence) {
-      maxConfidence = result->classification[i].value;
-      foundHighConfidence = true;
-    }
+  // 2) Readings from this cycle → generate new MID, build payload, save to NVS.
+  generateMeasurementId();
+  Serial.printf("New measurement ID: %s\n", measurement_id);
+  String telemetryAscii = buildLineProtocolASCII();
+  if (!nvsSavePendingTelemetry(telemetryAscii, measurement_id, (uint32_t)millis())) {
+    Serial.println("WARNING: Failed to persist telemetry to NVS (risk of data loss if TX fails)");
   }
-  if (foundHighConfidence) {
-    ei_printf("*** HIGH CONFIDENCE - sending stub and sleeping 10s ***\r\n");
-    runMainJob();
-    enterSleepMode();
-  }
-}
 
-void runMultiImpulseClassification(uint8_t* image_buffer) {
-  (void)image_buffer;
-  ei_impulse_result_t result = {0};
-  ei_signal_t signal;
-  signal.total_length = EI_CLASSIFIER_INPUT_WIDTH * EI_CLASSIFIER_INPUT_HEIGHT;
-  signal.get_data = &ei_camera_get_data;
-  signal.total_length = impulse_785968_1.dsp_input_frame_size;
-  signal.get_data = &get_signal_data_785968;
-  EI_IMPULSE_ERROR res = process_impulse(&impulse_handle_785968_1, &signal, &result, debug_nn);
-  if (res == EI_IMPULSE_OK) {
-    float max_confidence = 0.0f;
-    int best_class = -1;
-    for (uint16_t i = 0; i < impulse_785968_1.label_count; i++) {
-      if (result.classification[i].value > max_confidence) {
-        max_confidence = result.classification[i].value;
-        best_class = i;
-      }
-    }
-    if (best_class >= 0) {
-      levelConfidence = max_confidence;
-      if (strstr(impulse_785968_1.categories[best_class], "level_0") != nullptr) fillLevel = 0.0f;
-      else if (strstr(impulse_785968_1.categories[best_class], "level_1") != nullptr) fillLevel = 0.25f;
-      else if (strstr(impulse_785968_1.categories[best_class], "level_2") != nullptr) fillLevel = 0.5f;
-      else if (strstr(impulse_785968_1.categories[best_class], "level_3") != nullptr) fillLevel = 0.75f;
-      else if (strstr(impulse_785968_1.categories[best_class], "level_4") != nullptr) fillLevel = 1.0f;
-      else fillLevel = -1.0f;
-    }
+  // 3) Send it.
+  oled_layout_transmit("Send telemetry...");
+  bool sendSuccess = sendTelemetryOverTCP(telemetryAscii, measurement_id);
+  if (sendSuccess) {
+    Serial.println("Telemetry transmitted successfully");
+    nvsClearPendingTelemetry();
+    oled_layout_transmit("TX OK");
+  } else {
+    Serial.println("WARNING: Telemetry transmission FAILED (kept pending in NVS)");
+    oled_layout_transmit("TX FAIL");
   }
-  signal.total_length = impulse_785971_1.dsp_input_frame_size;
-  signal.get_data = &get_signal_data_785971;
-  res = process_impulse(&impulse_handle_785971_1, &signal, &result, debug_nn);
-  if (res == EI_IMPULSE_OK) {
-    for (uint16_t i = 0; i < impulse_785971_1.label_count && i < 13; i++) {
-      materialClassConfidences[i] = result.classification[i].value;
-    }
-    float max_confidence = 0.0f;
-    int best_class = -1;
-    for (uint16_t i = 0; i < impulse_785971_1.label_count; i++) {
-      if (result.classification[i].value > max_confidence) {
-        max_confidence = result.classification[i].value;
-        best_class = i;
-      }
-    }
-    if (best_class >= 0) {
-      detectedMaterial = String(impulse_785971_1.categories[best_class]);
-      materialConfidence = max_confidence;
-    }
-  }
-  overallConfidence = (levelConfidence + materialConfidence) / 2.0f;
-  oledStatus.fillLevel = fillLevel >= 0 ? fillLevel * 100.0f : -1.0f;
-  oledStatus.material = detectedMaterial;
-  oledStatus.lvlConf = levelConfidence;
-  oledStatus.matConf = materialConfidence;
-  oled_update();
-  oled_layout_main();
-  signal.total_length = impulse_785968_1.dsp_input_frame_size;
-  signal.get_data = &get_signal_data_785968;
-  res = process_impulse(&impulse_handle_785968_1, &signal, &result, false);
-  if (res == EI_IMPULSE_OK) {
-    float max_confidence = 0.0f;
-    for (uint16_t i = 0; i < impulse_785968_1.label_count; i++) {
-      if (result.classification[i].value > max_confidence) max_confidence = result.classification[i].value;
-    }
-    if (max_confidence >= 0.3f) {
-      checkHighConfidenceAndSleep(&result);
-    }
-  }
-}
-
-#define APP_TASK_STACK 10240
-static void appTask(void* pvParameters) {
-  for (;;) {
-    if (isCycleTimeoutExceeded()) {
-      ei_printf("SAFETY: cycle timeout, entering sleep\n");
-      enterSleepMode();
-      return;
-    }
-    vTaskDelay(pdMS_TO_TICKS(50));
-    snapshot_buf = (uint8_t*)heap_caps_malloc(
-        EI_CAMERA_RAW_FRAME_BUFFER_COLS * EI_CAMERA_RAW_FRAME_BUFFER_ROWS * EI_CAMERA_FRAME_BYTE_SIZE,
-        MALLOC_CAP_SPIRAM);
-    if (snapshot_buf == nullptr) {
-      snapshot_buf = (uint8_t*)malloc(
-          EI_CAMERA_RAW_FRAME_BUFFER_COLS * EI_CAMERA_RAW_FRAME_BUFFER_ROWS * EI_CAMERA_FRAME_BYTE_SIZE);
-    }
-    if (snapshot_buf == nullptr) {
-      ei_printf("ERR: Failed to allocate snapshot buffer!\n");
-      continue;
-    }
-    if (!ei_camera_capture((size_t)EI_CLASSIFIER_INPUT_WIDTH, (size_t)EI_CLASSIFIER_INPUT_HEIGHT, snapshot_buf)) {
-      heap_caps_free(snapshot_buf);
-      snapshot_buf = nullptr;
-      vTaskDelay(pdMS_TO_TICKS(5000));
-      continue;
-    }
-    runMultiImpulseClassification(snapshot_buf);
-    if (snapshot_buf) {
-      heap_caps_free(snapshot_buf);
-      snapshot_buf = nullptr;
-    }
-  }
+  delay(2000);
+  enterSleepMode();
 }
 
 void setup() {
-  // Phase 1a: DFR0975 order — brownout off, camera power, then Serial
   WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
 
-  rtc_gpio_hold_dis((gpio_num_t)VDD_POWER);
-  pinMode(VDD_POWER, OUTPUT);
-  digitalWrite(VDD_POWER, HIGH);
-
-  delay(300);
+  pinMode(LD_SWCH_1, OUTPUT);
+  digitalWrite(LD_SWCH_1, HIGH);
+  pinMode(LD_SWCH_2, OUTPUT);
+  digitalWrite(LD_SWCH_2, HIGH);
+  // Give peripherals time to power up (ADS1115 + OLED can be sensitive right after rail enable)
+  delay(800);
 
   Serial.begin(115200);
   delay(500);
@@ -1587,61 +1626,101 @@ void setup() {
     delay(10);
   }
 
-  // Optional: boot detection and PSRAM
+#ifdef CALIBRATION_MODE
+  Serial.println("=== CALIBRATION MODE ===");
+  i2cBusRecover();
+  Wire.setPins(I2C_SDA_GPIO, I2C_SCL_GPIO);
+  if (!initADS1115()) {
+    Serial.println("ADS1115 init failed. Halting.");
+    while (1) delay(1000);
+  }
+  Wire.setClock(I2C_CLOCK_HZ);
+  i2c_bus_initialized = true;
+  Serial.printf("k_SIG1=%.3f k_SIG3=%.3f (displacement = k * voltage)\n",
+               (float)CALIBRATION_K_SIG1, (float)CALIBRATION_K_SIG3);
+  Serial.println("Reading every 1s. SIG1(V) SIG3(V) | SIG1(mm) SIG3(mm)");
+#else
   esp_reset_reason_t resetReason = esp_reset_reason();
   esp_sleep_wakeup_cause_t wakeupCause = esp_sleep_get_wakeup_cause();
   if (resetReason == ESP_RST_POWERON) {
     Serial.println("=== COLD BOOT ===");
+    showOLED = true;
   } else if (wakeupCause == ESP_SLEEP_WAKEUP_TIMER || wakeupCause == ESP_SLEEP_WAKEUP_EXT0 || wakeupCause == ESP_SLEEP_WAKEUP_EXT1) {
     Serial.println("=== DEEP SLEEP WAKEUP ===");
     customSleepDuration = DEFAULT_SLEEP_TIME;
+    // Power-saving requirement: do not use OLED after deep sleep wake.
+    showOLED = false;
   } else {
     Serial.println("=== WARM RESET ===");
+    showOLED = true;
   }
-  Serial.println("Camera power ON (GPIO 13)");
   heap_caps_malloc_extmem_enable(100000);
 
-  // Phase 1b: camera init with retry
-  bool cameraOk = false;
-  const int MAX_CAMERA_RETRIES = 3;
-  for (int attempt = 1; attempt <= MAX_CAMERA_RETRIES; attempt++) {
-    Serial.printf("Camera init attempt %d/%d...\n", attempt, MAX_CAMERA_RETRIES);
-    if (camera_init()) {
-      cameraOk = true;
+  // ---- I2C + ADS1115 bring-up ----
+  // We explicitly bring up Wire first, then init ADS with retries.
+  // This is more robust than relying on library internals when the bus is recovering from SDA-stuck-low.
+  i2cBusRecover();
+  Wire.end();
+  delay(10);
+  // Ensure pullups even if external pullups are weak/missing.
+  pinMode(I2C_SDA_GPIO, INPUT_PULLUP);
+  pinMode(I2C_SCL_GPIO, INPUT_PULLUP);
+  delay(5);
+  Wire.begin(I2C_SDA_GPIO, I2C_SCL_GPIO);
+  Wire.setClock(I2C_CLOCK_HZ);
+  Wire.setTimeOut(100);
+  i2c_bus_initialized = true;
+
+  ads.setGain(GAIN_TWO);        // 2x gain +/- 2.048V
+  ads.setDataRate(RATE_ADS1115_128SPS);
+
+  bool adsOk = false;
+  for (int attempt = 1; attempt <= 5 && !adsOk; attempt++) {
+    delay(20);
+    if (ads1115InitLowLevel()) {
+      adsOk = true;
       break;
     }
-    if (attempt < MAX_CAMERA_RETRIES) {
-      Serial.println("Cleaning up and waiting 2s before retry...");
-      esp_camera_deinit();
-      s_camera_initialised = false;
-      is_initialised = false;
+    Serial.printf("[WARN] ADS1115 init attempt %d/5 failed (low-level).\n", attempt);
+    i2cQuickProbe();
+    i2cBusRecover();
+    delay(20);
+    Wire.end();
+    delay(10);
+    Wire.begin(I2C_SDA_GPIO, I2C_SCL_GPIO);
+    Wire.setClock(I2C_CLOCK_HZ);
+    Wire.setTimeOut(100);
+    delay(10);
+  }
+
+  if (!adsOk) {
+    Serial.println("Failed to initialize ADS after retries.");
+    i2cScan();
+    ads1115_initialized = false; // keep system alive
+  } else {
+    ads1115_initialized = true;
+    Serial.printf("[DBG] ADS1115 OK (low-level), Wire clock=%lu Hz\n", (unsigned long)Wire.getClock());
+  }
+
+  if (showOLED) {
+    Serial.printf("Initializing SSD1315 OLED (I2C SDA: GPIO%d, SCL: GPIO%d)...\n", I2C_SDA_GPIO, I2C_SCL_GPIO);
+    if (!u8g2.begin()) {
+      Serial.println("ERROR: OLED display initialization failed!");
+    } else {
+      // IMPORTANT: force OLED to use the same bus speed as the rest of I2C.
+      // U8g2 defaults to 400kHz on some targets; switching clocks back/forth was causing ADS1115 flakiness.
+      u8g2.setBusClock(I2C_CLOCK_HZ);
+      Wire.setClock(I2C_CLOCK_HZ);
+
+      Serial.println("OLED display initialized successfully!");
+      oled_splash();
       delay(2000);
     }
-  }
-  if (!cameraOk) {
-    Serial.printf("ERROR: Camera failed after %d attempts\n", MAX_CAMERA_RETRIES);
-  }
-
-  // Phase 1c: I2C and OLED (after camera; same GPIO1/2 for I2C)
-  Serial.printf("Initializing SSD1315 OLED (I2C SDA: GPIO%d, SCL: GPIO%d)...\n", SIOD_GPIO_NUM, SIOC_GPIO_NUM);
-  initI2CBusOnce();
-  if (!u8g2.begin()) {
-    Serial.println("ERROR: OLED display initialization failed!");
+    oled_status("Starting...", "Init done", 0);
   } else {
-    Serial.println("OLED display initialized successfully!");
-    oled_splash();
-    delay(2000);
+    Serial.println("OLED disabled on deep sleep wake (power save)");
   }
-  oled_status("Starting...", "Init done", 0);
 
-  if (useSHT30) {
-    Serial.println("Initializing SHT30...");
-    if (sht30.begin() == 0) {
-      Serial.println("SHT30 OK");
-    } else {
-      Serial.println("SHT30 init failed");
-    }
-  }
   if (useFuelGauge) {
     if (initializeMAX17048()) {
       Serial.println("MAX17048 OK");
@@ -1670,27 +1749,26 @@ void setup() {
 
   initializeDeviceIdentity();
 
-  if (useGNSS) {
-    while (!gnss.begin()) {
-      Serial.println("GNSS not found");
-      oled_status("GNSS not", "found", -1);
-      delay(1000);
-    }
-    gnss.enablePower();
-    gnss.setGnss(eGPS_BeiDou_GLONASS);
-    gnss.setRgbOff();
-    getGNSS();
-  }
-
   s_serialMutex = xSemaphoreCreateMutex();
   if (s_serialMutex != NULL) {
-    Serial.println("=== ESP32-S3 FreeRTOS app starting ===");
+    Serial.println("=== ESP32-S3 NB-SLPIS starting ===");
   }
 
   cycleStartTime = millis();
-  xTaskCreate(appTask, "app", APP_TASK_STACK, NULL, 1, NULL);
+  runMainJob();
+#endif
 }
 
 void loop() {
+#ifdef CALIBRATION_MODE
+  float sig1V, sig3V;
+  if (readADS1115Signals(sig1V, sig3V)) {
+    float d1 = CALIBRATION_K_SIG1 * sig1V;
+    float d3 = CALIBRATION_K_SIG3 * sig3V;
+    Serial.printf("%.6f %.6f | %.3f %.3f\n", sig1V, sig3V, d1, d3);
+  }
+  delay(1000);
+#else
   vTaskDelay(portMAX_DELAY);
+#endif
 }
